@@ -120,6 +120,8 @@ modules.order
 !.mailmap
 !.pylintrc
 !.rustfmt.toml
+!.nvchecker.toml
+!.github/
 
 #
 # Generated include files
@@ -193,3 +195,7 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# nvchecker runtime files
+old_ver.json
+new_ver.json

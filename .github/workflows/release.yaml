@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  workflow_call:
+    secrets:
+      GPG_PRIVATE_KEY:
+        required: true
+      GPG_PASSPHRASE:
+        required: true
+      AWS_ACCESS_KEY:
+        required: true
+      AWS_SECRET_KEY:
+        required: true
+      S3_ENDPOINT:
+        required: true
+      S3_BUCKET:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: Create GitHub release kernel package
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download kernel package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: linux-custom-package-${{ github.ref_name }}-*
+          merge-multiple: true
+
+      - name: Release metadata
+        id: release_ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "RELEASE_NAME=$(date +%Y%m%d%H%M%S)-${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          DELIM="__CI_CHANGELOG_${{ github.run_id }}__"
+          {
+            echo "CHANGELOG<<$DELIM"
+            gh api "repos/${{ github.repository }}/commits/${{ github.sha }}" --jq .commit.message
+            echo "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.release_ver.outputs.RELEASE_NAME }}
+          target_commitish: ${{ github.sha }}
+          files: "**/*"
+          body: |
+            Changelog:
+            ````
+            ${{ steps.release_ver.outputs.CHANGELOG }}
+            ````
+
+            How to install (Arch Linux)
+
+              1. Import the key ID:
+              ```
+              $ sudo pacman-key --recv-keys 6E8CA7C489F102D2
+              $ sudo pacman-key --lsign-key 6E8CA7C489F102D2
+              ```
+
+              2. Append the following repo to `/etc/pacman.conf`:
+              ```
+              [linux-custom]
+              Server = https://repo.repinger.com/archlinux/$repo/os/$arch
+              ```
+
+              3. Fetch & install the kernel:
+              ```
+              $ sudo pacman -Sy \
+                  linux-custom-${{ github.ref_name }} \
+                  linux-custom-${{ github.ref_name }}-headers
+              ```
+
+  arch-repo-release:
+    name: Create Arch Linux repository release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: arch-repo-release
+      cancel-in-progress: false
+    container:
+      image: archlinux:base-devel
+    env:
+      REPO_DIR: "archlinux/linux-custom/os/x86_64"
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_KEY }}
+      AWS_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT }}
+      AWS_S3_BUCKET: ${{ secrets.S3_BUCKET }}
+      AWS_DEFAULT_REGION: auto
+
+    steps:
+      - name: Install aws-cli & update
+        run: |
+          pacman -Syu --noconfirm aws-cli-v2 git
+
+      - name: Checkout composite action
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+
+      - name: Setup GPG
+        uses: ./.github/actions/setup-gpg
+        with:
+          gpg-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: ${{ secrets.GPG_PASSPHRASE }}
+
+      - name: Download Arch Linux package artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-custom-package-${{ github.ref_name }}-archlinux
+          path: artifacts
+
+      - name: Download signature artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-custom-sig-${{ github.ref_name }}
+          path: artifacts
+
+      - name: Create repository structure
+        run: |
+          : "${AWS_S3_BUCKET:?AWS_S3_BUCKET must be set}"
+          mkdir -p "$REPO_DIR"
+          aws s3 sync "s3://$AWS_S3_BUCKET/$REPO_DIR/" "$REPO_DIR/"
+
+          new_pkgs=()
+          while IFS= read -r -d '' file; do
+            mv -v "$file" "$REPO_DIR/"
+            case "$file" in
+              *.pkg.tar.zst) new_pkgs+=("$REPO_DIR/$(basename "$file")") ;;
+            esac
+          done < <(find artifacts -type f \( -name "*.pkg.tar.zst" -o -name "*.sig" \) -print0)
+
+          if [ "${#new_pkgs[@]}" -eq 0 ]; then
+            echo "No Arch Linux packages found in artifacts"
+            exit 1
+          fi
+
+          repo-add -n -R -s -v \
+            "$REPO_DIR/linux-custom.db.tar.gz" \
+            "${new_pkgs[@]}"
+
+          for sig in "$REPO_DIR"/*.pkg.tar.zst.sig; do
+            [ -e "$sig" ] || continue
+            [ -e "${sig%.sig}" ] || rm -v "$sig"
+          done
+
+          ls -lash "$REPO_DIR"
+
+      - name: Upload repository to S3 bucket
+        run: |
+          : "${AWS_S3_BUCKET:?AWS_S3_BUCKET must be set}"
+          # R2 ListObjectsV2 returns prefix keys out of UTF-8 order, breaking aws s3 sync --delete.
+          aws s3 cp "$REPO_DIR/" "s3://$AWS_S3_BUCKET/$REPO_DIR/" --recursive
+
+          local_files=$(mktemp)
+          remote_files=$(mktemp)
+          trap 'rm -f "$local_files" "$remote_files"' EXIT
+
+          find "$REPO_DIR" -maxdepth 1 \( -type f -o -type l \) -printf '%f\n' | LC_ALL=C sort > "$local_files"
+          aws s3 ls "s3://$AWS_S3_BUCKET/$REPO_DIR/" | awk 'NF >= 4 && $1 != "PRE" { print $4 }' | LC_ALL=C sort > "$remote_files"
+
+          comm -23 "$remote_files" "$local_files" | while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            aws s3 rm "s3://$AWS_S3_BUCKET/$REPO_DIR/$key"
+          done
