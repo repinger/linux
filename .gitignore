@@ -115,6 +115,8 @@ modules.order
 !.mailmap
 !.pylintrc
 !.rustfmt.toml
+!.nvchecker.toml
+!.github/
 
 #
 # Generated include files
@@ -182,3 +184,7 @@ sphinx_*/
 
 # Rust analyzer configuration
 /rust-project.json
+
+# nvchecker runtime files
+old_ver.json
+new_ver.json
