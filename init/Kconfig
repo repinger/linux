@@ -2015,6 +2015,10 @@ config GUEST_PERF_EVENTS
 	bool
 	depends on HAVE_PERF_EVENTS
 
+config PERF_GUEST_MEDIATED_PMU
+	bool
+	depends on GUEST_PERF_EVENTS
+
 config PERF_USE_VMALLOC
 	bool
 	help
@@ -2143,6 +2147,8 @@ config TRACEPOINTS
 	select TASKS_TRACE_RCU
 
 source "kernel/Kconfig.kexec"
+
+source "kernel/liveupdate/Kconfig"
 
 endmenu		# General setup
 
