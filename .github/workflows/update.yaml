@@ -1,0 +1,102 @@
+name: Auto-merge upstream kernel releases
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check-and-merge:
+    name: Check & merge ${{ matrix.branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: stable
+            nvchecker_entry: linux-stable
+            moniker: stable
+            upstream_repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux
+          - branch: lts
+            nvchecker_entry: linux-lts
+            moniker: longterm
+            upstream_repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 1
+          token: ${{ secrets.MY_PAT }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Install nvchecker
+        run: pip install nvchecker
+
+      - name: Generate old_ver.json from Makefile
+        run: |
+          VERSION=$(sed -n 's/^VERSION = //p' Makefile)
+          PATCHLEVEL=$(sed -n 's/^PATCHLEVEL = //p' Makefile)
+          SUBLEVEL=$(sed -n 's/^SUBLEVEL = //p' Makefile)
+          CURRENT_VER="${VERSION}.${PATCHLEVEL}.${SUBLEVEL}"
+          echo "Current ${{ matrix.branch }} kernel version: ${CURRENT_VER}"
+          echo "{\"${{ matrix.nvchecker_entry }}\": \"${CURRENT_VER}\"}" > old_ver.json
+
+      - name: Run nvchecker
+        run: nvchecker -c .nvchecker.toml
+
+      - name: Check for updates
+        id: check
+        run: |
+          NVCMP_OUT=$(nvcmp -c .nvchecker.toml)
+          echo "$NVCMP_OUT"
+          if echo "$NVCMP_OUT" | grep -qE "(^|[[:space:]])${{ matrix.nvchecker_entry }}([[:space:]]|$)"; then
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "New ${{ matrix.branch }} kernel version detected. Merging upstream..."
+          else
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "No new ${{ matrix.branch }} kernel version detected. Skipping merge."
+          fi
+
+      - name: Configure git
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor }}@users.noreply.github.com"
+
+      - name: Fetch upstream branch
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git fetch --unshallow --filter=blob:none origin "${{ matrix.branch }}"
+          UPSTREAM_VER=$(curl -sf https://kernel.org/releases.json | \
+            jq -r --arg m "${{ matrix.moniker }}" '[.releases[] | select(.moniker == $m)] | first | .version')
+          IFS=. read -r MAJ MIN _ <<< "$UPSTREAM_VER"
+          UPSTREAM_BRANCH="linux-${MAJ}.${MIN}.y"
+          if [[ ! "$UPSTREAM_BRANCH" =~ ^linux-[0-9]+\.[0-9]+\.y$ ]]; then
+            echo "Invalid resolved upstream branch: $UPSTREAM_BRANCH (from $UPSTREAM_VER)"
+            exit 1
+          fi
+          echo "Fetching $UPSTREAM_BRANCH from ${{ matrix.upstream_repo }}"
+          git fetch "${{ matrix.upstream_repo }}" "$UPSTREAM_BRANCH"
+
+      - name: Merge upstream
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git merge FETCH_HEAD --no-edit --log --signoff
+
+      - name: Push to trigger CI
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git push origin ${{ matrix.branch }}
