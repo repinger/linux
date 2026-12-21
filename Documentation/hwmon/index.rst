@@ -111,6 +111,7 @@ Hardware Monitoring Kernel Drivers
    ir36021
    isl28022
    isl68137
+   it5571-fan
    it87
    jc42
    k10temp

@@ -905,6 +905,18 @@ config SENSORS_IBMPOWERNV
 	  This driver can also be built as a module. If so, the module
 	  will be called ibmpowernv.
 
+config SENSORS_IT5571_FAN
+	tristate "ITE IT5571 EC fan monitor and PWM control"
+	depends on X86 && HWMON && DMI
+	help
+	  If you say yes here you get support for fan RPM monitoring and
+	  PWM speed control on laptops using the ITE IT5571 Embedded
+	  Controller via the Super I/O I2EC indirect window. Board register
+	  layouts are matched via DMI.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called it5571-fan.
+
 config SENSORS_IIO_HWMON
 	tristate "Hwmon driver that uses channels specified via iio maps"
 	depends on IIO
