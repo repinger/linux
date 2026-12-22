@@ -1,0 +1,97 @@
+name: Auto-merge upstream kernel releases
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check-and-merge:
+    name: Check & merge ${{ matrix.branch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - branch: stable
+            upstream_repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux
+          - branch: lts
+            upstream_repo: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.branch }}
+          fetch-depth: 1
+          token: ${{ secrets.MY_PAT }}
+
+      - name: Check for updates
+        id: check
+        run: |
+          CURRENT_VER=$(make -s kernelversion)
+          if [[ ! "$CURRENT_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            echo "Unexpected kernelversion: $CURRENT_VER"
+            exit 1
+          fi
+          MAJ="${BASH_REMATCH[1]}"
+          MIN="${BASH_REMATCH[2]}"
+          echo "Current ${{ matrix.branch }} kernel version: ${CURRENT_VER}"
+
+          UPSTREAM_TAG=$(git ls-remote --tags --refs "${{ matrix.upstream_repo }}" "refs/tags/v${MAJ}.${MIN}.*" \
+            | sed 's#.*refs/tags/##' \
+            | grep -E "^v${MAJ}\.${MIN}\.[0-9]+$" \
+            | sort -V \
+            | tail -n1 || true)
+          if [[ -z "$UPSTREAM_TAG" ]]; then
+            echo "No v${MAJ}.${MIN}.x tag found upstream yet. Skipping merge."
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          UPSTREAM_VER="${UPSTREAM_TAG#v}"
+          echo "Current: $CURRENT_VER, Upstream: $UPSTREAM_VER"
+          if [[ "$UPSTREAM_VER" != "$CURRENT_VER" ]] && \
+             [[ "$(printf '%s\n%s\n' "$CURRENT_VER" "$UPSTREAM_VER" | sort -V | tail -n1)" == "$UPSTREAM_VER" ]]; then
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
+            echo "upstream_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
+            echo "New ${{ matrix.branch }} kernel version detected. Merging upstream..."
+          else
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
+            echo "No newer ${{ matrix.branch }} kernel version detected. Skipping merge."
+          fi
+
+      - name: Configure git
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git config user.name "${{ github.actor }}"
+          git config user.email "${{ github.actor }}@users.noreply.github.com"
+
+      - name: Fetch upstream tag
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git fetch --unshallow --filter=blob:none origin "${{ matrix.branch }}"
+          UPSTREAM_TAG="${{ steps.check.outputs.upstream_tag }}"
+          if [[ ! "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid resolved upstream tag: $UPSTREAM_TAG"
+            exit 1
+          fi
+          echo "Fetching refs/tags/$UPSTREAM_TAG from ${{ matrix.upstream_repo }}"
+          git fetch "${{ matrix.upstream_repo }}" "refs/tags/$UPSTREAM_TAG"
+
+      - name: Merge upstream
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git merge FETCH_HEAD --no-edit --log --signoff
+
+      - name: Push to trigger CI
+        if: steps.check.outputs.has_update == 'true'
+        run: |
+          git push origin ${{ matrix.branch }}
